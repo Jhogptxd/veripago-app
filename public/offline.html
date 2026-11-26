@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#121a2e" />
+    <title>Sin conexión · VeriPago</title>
+    <style>
+      :root { color-scheme: dark; }
+      body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: #121a2e; color: #f1f5f9;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; text-align: center; padding: 24px; }
+      .card { max-width: 340px; }
+      svg { width: 64px; height: 64px; }
+      h1 { font-size: 22px; margin: 20px 0 8px; }
+      p { color: #94a3b8; line-height: 1.5; margin: 0 0 24px; }
+      button { background: #2fd17a; color: #121a2e; border: 0; border-radius: 14px; padding: 14px 22px; font-weight: 800; font-size: 16px; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1e293b"/><path d="M14 33.5 26.5 46 50 19" fill="none" stroke="#2fd17a" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h1>Sin conexión a internet</h1>
+      <p>La caja necesita internet para recibir los pagos del banco en vivo. No entregues productos sin verificar el pago.</p>
+      <button onclick="location.reload()">Reintentar</button>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,213 @@
+// VeriPago — Esquema de base de datos (Blueprint Sección 6)
+// Garantiza a nivel de BD que ningún pago bancario ni comprobante pueda
+// duplicarse ni reclamarse dos veces.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum PaymentStatus {
+  AVAILABLE // Llegó al banco, aún no ha sido asignado a ningún pedido en caja
+  CLAIMED // Ya fue validado y asignado por un cajero/motorizado (bloqueado)
+  FLAGGED // Marcado como sospechoso o intento de reutilización
+}
+
+enum VerificationResult {
+  VERIFIED // Coincidencia exacta con correo bancario disponible
+  ALREADY_CLAIMED // Estafa: El pago sí existió pero ya fue usado antes
+  NOT_FOUND_IN_BANK // Peligro: Captura falsa o transferencia interbancaria no acreditada
+  AMOUNT_MISMATCH // El comprobante existe pero el monto fue alterado en la imagen
+}
+
+enum Plan {
+  TRIAL
+  EMPRENDE // $9.99
+  NEGOCIO // $24.99
+  CADENA // $59.00
+}
+
+enum SubscriptionStatus {
+  TRIAL_ACTIVE // Prueba gratis vigente hasta trialEndsAt
+  ACTIVE // Mes pagado vigente hasta currentPeriodEndsAt
+  PAST_DUE // Mes vencido sin pago (gracia corta)
+  SUSPENDED // Bloqueado por el fundador
+}
+
+enum BankSource {
+  DEUNA
+  PICHINCHA
+  GUAYAQUIL
+  PRODUBANCO
+  JEP
+  OTRO
+}
+
+enum InboundEmailStatus {
+  PARSED // Se creó una BankNotification
+  DUPLICATE // Mismo comprobante ya registrado (reenvío repetido del banco)
+  IGNORED // No es una acreditación efectiva (SPI en proceso, débito, publicidad...)
+  FORWARDING_CONFIRMATION // Correo de confirmación de reenvío de Gmail/Outlook
+  ERROR // No se pudo interpretar
+}
+
+model Organization {
+  id                String             @id @default(cuid())
+  name              String // Ej: "Restaurante Los Choris"
+  ownerEmail        String             @unique
+  storeCode         String             @unique // Código corto para que los cajeros entren: "los-choris"
+  ownerPasswordHash String? // Solo sin Supabase Auth (modo local): scrypt de la contraseña del dueño
+  inboundEmailAlias String             @unique // Ej: "los-choris-89a3f1@inbound.veripago.app" (no adivinable)
+  ownerWhatsapp     String? // Ej: "593991234567" — destino de los cierres de caja
+  // Suscripción SaaS (controlada desde /admin)
+  plan                Plan               @default(TRIAL)
+  subscriptionStatus  SubscriptionStatus @default(TRIAL_ACTIVE)
+  trialEndsAt         DateTime           @default(dbgenerated("(now() + '7 days'::interval)"))
+  currentPeriodEndsAt DateTime? // Fin del mes pagado
+  monthlyPriceCents   Int                @default(0)
+  isSandbox           Boolean            @default(false) // Negocio de la demo pública /demo (fuera de métricas)
+  // Ficha de cobro que la caja le muestra al cliente ("Cobrar / Mostrar QR")
+  payBankName       String? // Ej: "Banco Pichincha"
+  payAccountType    String? // "AHORROS" | "CORRIENTE"
+  payAccountNumber  String?
+  payHolderName     String?
+  payHolderId       String? // RUC (13) o cédula (10)
+  deunaQrImage      String? // Imagen del QR de DeUna como Data URI (comprimida en el navegador)
+  deunaQrPayload    String? // Alternativa: código/enlace del QR de DeUna (se dibuja en la caja)
+  // Verificación de reenvío de Gmail capturada por el webhook
+  gmailForwardingCode String?
+  gmailForwardingLink String? // Solo enlaces https de *.google.com
+  gmailForwardingFrom String? // Cuenta de Gmail que solicitó el reenvío
+  gmailForwardingAt   DateTime?
+  createdAt         DateTime           @default(now())
+  terminals         CashierTerminal[]
+  bankNotifications BankNotification[]
+  receiptScans      ReceiptScan[]
+  inboundEmails     InboundEmailLog[]
+  shiftCloses       ShiftClose[]
+}
+
+model CashierTerminal {
+  id              String             @id @default(cuid())
+  organizationId  String
+  organization    Organization       @relation(fields: [organizationId], references: [id])
+  name            String // Ej: "Caja Principal" o "Motorizado Juan"
+  kind            String             @default("CAJA") // "CAJA" | "MOTORIZADO"
+  accessPinHash   String // PIN de 4 a 6 dígitos para acceso sin ver datos sensibles
+  isActive        Boolean            @default(true)
+  createdAt       DateTime           @default(now())
+  claimedPayments BankNotification[]
+  scans           ReceiptScan[]
+  shiftCloses     ShiftClose[]
+
+  @@index([organizationId])
+}
+
+model BankNotification {
+  id                  String           @id @default(cuid())
+  organizationId      String
+  organization        Organization     @relation(fields: [organizationId], references: [id])
+  bankSource          BankSource
+  amount              Decimal          @db.Decimal(12, 2)
+  referenceNumber     String // No. de comprobante / documento / referencia
+  senderName          String? // Nombre (parcial) del ordenante
+  transactionAt       DateTime // Fecha/hora indicada por el banco
+  receivedAt          DateTime         @default(now()) // Llegada del correo a VeriPago
+  emailSubject        String?
+  parserUsed          String // "pichincha-deuna" | "guayaquil" | "produbanco" | "ai-fallback"
+  status              PaymentStatus    @default(AVAILABLE)
+  claimedAt           DateTime?
+  claimedByTerminalId String?
+  claimedByTerminal   CashierTerminal? @relation(fields: [claimedByTerminalId], references: [id])
+  claimedByName       String? // Nombre exacto de la caja/motorizado al momento de reclamar
+  receiptScans        ReceiptScan[]
+
+  // Anti-duplicados: el mismo comprobante bancario no puede registrarse dos veces
+  @@unique([organizationId, bankSource, referenceNumber])
+  @@index([organizationId, status, amount])
+  @@index([organizationId, receivedAt])
+}
+
+model ReceiptScan {
+  id                    String             @id @default(cuid())
+  organizationId        String
+  organization          Organization       @relation(fields: [organizationId], references: [id])
+  terminalId            String
+  terminal              CashierTerminal    @relation(fields: [terminalId], references: [id])
+  terminalName          String? // Nombre exacto de la caja al momento del escaneo
+  imageSha256           String?
+  imageDataUri          String? // Evidencia: captura comprimida (<150 KB) para que el dueño la inspeccione // Huella de la imagen (detecta la misma captura reenviada)
+  isBankReceipt         Boolean
+  bankDetected          BankSource?
+  extractedAmount       Decimal?           @db.Decimal(12, 2)
+  extractedReference    String?
+  extractedSenderName   String?
+  extractedDateTime     String?
+  transferType          String? // "DIRECT_OR_IMMEDIATE" | "INTERBANK_SPI_PENDING"
+  tamperingSuspected    Boolean            @default(false)
+  result                VerificationResult
+  severity              String? // "success" | "warning" | "danger"
+  title                 String? // Texto grande de la pantalla de resultado
+  source                String             @default("CAMERA") // "CAMERA" | "SIMULATOR"
+  matchStrategy         String? // "REFERENCE" | "AMOUNT_TIME_NAME" | "IMAGE_HASH" | null
+  message               String
+  matchedNotificationId String?
+  matchedNotification   BankNotification?  @relation(fields: [matchedNotificationId], references: [id])
+  aiModel               String?
+  rawExtraction         Json?
+  createdAt             DateTime           @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, result])
+}
+
+// Cierre de turno de una caja/motorizado (lo que se envió al dueño por WhatsApp)
+model ShiftClose {
+  id             String          @id @default(cuid())
+  organizationId String
+  organization   Organization    @relation(fields: [organizationId], references: [id])
+  terminalId     String
+  terminal       CashierTerminal @relation(fields: [terminalId], references: [id])
+  terminalName   String // Nombre exacto al cerrar
+  periodStart    DateTime
+  periodEnd      DateTime
+  paymentsCount  Int
+  totalAmount    Decimal         @db.Decimal(12, 2)
+  fraudBlocked   Int
+  breakdown      Json // [{ bank, label, count, total }]
+  channel        String // "WHATSAPP" | "LOGOUT"
+  createdAt      DateTime        @default(now())
+
+  @@index([organizationId, createdAt])
+}
+
+// Rate limiting persistente (sirve también con varias instancias serverless)
+model RateLimit {
+  key             String    @id // Ej: "pin:203.0.113.5:demo-comercio"
+  count           Int       @default(0) // Intentos fallidos en la ventana actual
+  windowStartedAt DateTime  @default(now())
+  blockedUntil    DateTime?
+  updatedAt       DateTime  @updatedAt
+}
+
+// Bitácora de correos entrantes (auditoría del webhook y códigos de
+// confirmación de reenvío de Gmail/Outlook).
+model InboundEmailLog {
+  id             String             @id @default(cuid())
+  organizationId String?
+  organization   Organization?      @relation(fields: [organizationId], references: [id])
+  toAddress      String
+  fromAddress    String
+  subject        String
+  status         InboundEmailStatus
+  reason         String?
+  notificationId String?
+  createdAt      DateTime           @default(now())
+
+  @@index([organizationId, createdAt])
+}
